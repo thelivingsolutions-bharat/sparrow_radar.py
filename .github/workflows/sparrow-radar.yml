@@ -1,0 +1,74 @@
+name: Sparrow Radar Full-Market Scan
+
+on:
+  schedule:
+    # Every 15 minutes during NSE market hours (Mon-Fri, 03:45-10:15 UTC = 09:15-15:45 IST)
+    - cron: "*/15 3-10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      universe:
+        description: "Scan universe (all = ~4,500 NSE+BSE listed, fno = 221 F&O, liquid = 49 core)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - fno
+          - liquid
+
+concurrency:
+  group: sparrow-radar-scan
+  cancel-in-progress: true
+
+jobs:
+  scan-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install --upgrade pip && pip install yfinance pandas requests
+
+      - name: Run sparrow_radar.py full universe scan
+        env:
+          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BATCH_SIZE: "40"
+          MAX_ALERTS_PER_DAY: "0"
+        run: |
+          UNIV="${{ github.event.inputs.universe || 'all' }}"
+          echo "Running Sparrow Radar on universe: $UNIV"
+          python sparrow_radar.py --universe "$UNIV" --once
+
+      - name: Verify sparrow_signals.json
+        run: |
+          ls -lh sparrow_signals.json
+          python -c "import json; d=json.load(open('sparrow_signals.json')); print('Active:', len(d.get('active_signals', [])), 'Blocked:', len(d.get('blocked_signals', [])), 'Universe:', d.get('universe_count', d.get('scanned_count', '?')))"
+
+      - name: Upload sparrow_signals.json to Supabase Storage
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -e
+          SB_URL="${SUPABASE_URL:-https://hetqsqmtmfoukfkagenh.supabase.co}"
+          if [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "ERROR: Add SUPABASE_SERVICE_ROLE_KEY in GitHub Repo Settings -> Secrets -> Actions"
+            exit 1
+          fi
+          curl -sf -X POST "${SB_URL}/storage/v1/object/sparrow-data/sparrow_signals.json" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Content-Type: application/json" \
+            -H "x-upsert: true" \
+            --data-binary @sparrow_signals.json
+          echo "Uploaded sparrow_signals.json to Supabase Storage successfully!"
